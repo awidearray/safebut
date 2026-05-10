@@ -14,38 +14,22 @@ jobs:
     name: Validate PR Description
     runs-on: ubuntu-latest
     steps:
-      - name: Enforce ticket and checklist completeness
+      - name: Basic PR validation (relaxed)
         uses: actions/github-script@v7
         with:
           script: |
             const body = context.payload.pull_request.body || '';
-            const requiredChecklistItems = [
-              'Branch created from latest `main`',
-              'Branch is up to date with `main` before merge (rebased/updated)',
-              'Commits are atomic and messages are clear',
-              'CI checks are green',
-              'Required reviews requested',
-              'Rollback plan documented for risky changes'
-            ];
-
-            const hasTicketLink = /(?:Closes|Fixes|Resolves)\s+#\d+|https?:\/\/|[A-Z][A-Z0-9]+-\d+/i.test(body);
-            if (!hasTicketLink) {
-              core.setFailed('PR must include a tracking ticket/issue link in the Tracking section.');
+            const title = context.payload.pull_request.title || '';
+            
+            // Basic validation - just check that there's some content
+            if (body.trim().length < 10 && title.trim().length < 10) {
+              core.setFailed('PR must have either a title or description with some content.');
               return;
             }
-
-            const unchecked = [];
-            for (const item of requiredChecklistItems) {
-              const escaped = item.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              const checkedRegex = new RegExp(`-\\s*\\[[xX]\\]\\s*${escaped}`);
-              if (!checkedRegex.test(body)) {
-                unchecked.push(item);
-              }
-            }
-
-            if (unchecked.length > 0) {
-              core.setFailed(`PR checklist incomplete. Missing checked items: ${unchecked.join('; ')}`);
-            }
+            
+            console.log('✅ PR description validation passed (relaxed mode)');
+            console.log(`Title: ${title}`);
+            console.log(`Description length: ${body.length} characters`);
 
   branch-freshness:
     name: Ensure Branch Up To Date

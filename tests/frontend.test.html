@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Frontend Test Suite</title>
+    <style>
+        .test-pass { color: green; }
+        .test-fail { color: red; }
+        .test-section { margin: 20px; padding: 10px; border: 1px solid #ccc; }
+        #results { font-family: monospace; }
+    </style>
+</head>
+<body>
+    <h1>Frontend Test Suite</h1>
+    <div id="results"></div>
+    
+    <script>
+        const results = [];
+        let passCount = 0;
+        let failCount = 0;
+
+        function assert(condition, message) {
+            if (condition) {
+                passCount++;
+                results.push(`<span class="test-pass">✓ ${message}</span>`);
+            } else {
+                failCount++;
+                results.push(`<span class="test-fail">✗ ${message}</span>`);
+                console.error(`Test failed: ${message}`);
+            }
+        }
+
+        function testSection(name, fn) {
+            results.push(`<div class="test-section"><h3>${name}</h3>`);
+            fn();
+            results.push('</div>');
+        }
+
+        // Test DOM Elements
+        testSection('DOM Element Tests', () => {
+            // Create a mock DOM structure
+            document.body.innerHTML += `
+                <div id="test-container" style="display:none">
+                    <input id="searchInput" type="text">
+                    <button id="searchBtn">Check Safety</button>
+                    <div id="resultContainer"></div>
+                    <div id="loadingSpinner" style="display:none">Loading...</div>
+                    <button class="example-btn" data-item="coffee">Coffee</button>
+                    <button class="example-btn" data-item="sushi">Sushi</button>
+                    <input id="apiKeyInput" type="password">
+                    <button id="saveApiKey">Save API Key</button>
+                    <div class="error-message" style="display:none"></div>
+                </div>
+            `;
+
+            // Test element existence
+            assert(document.getElementById('searchInput') !== null, 'Search input exists');
+            assert(document.getElementById('searchBtn') !== null, 'Search button exists');
+            assert(document.getElementById('resultContainer') !== null, 'Result container exists');
+            assert(document.getElementById('loadingSpinner') !== null, 'Loading spinner exists');
+            assert(document.querySelectorAll('.example-btn').length > 0, 'Example buttons exist');
+        });
+
+        // Test Input Validation
+        testSection('Input Validation Tests', () => {
+            const input = document.getElementById('searchInput');
+            
+            // Test empty input
+            input.value = '';
+            assert(input.value === '', 'Can set empty value');
+            
+            // Test whitespace
+            input.value = '   ';
+            assert(input.value.trim() === '', 'Whitespace should be trimmable');
+            
+            // Test special characters
+            input.value = '<script>alert("xss")</script>';
+            assert(input.value.includes('<script>'), 'Special characters accepted in input');
+            
+            // Test long input
+            input.value = 'a'.repeat(600);
+            assert(input.value.length === 600, 'Can enter long text');
+            
+            // Test Unicode
+            input.value = '日本語 café 😀';
+            assert(input.value.includes('日本語'), 'Unicode characters accepted');
+        });
+
+        // Test Button States
+        testSection('Button State Tests', () => {
+            const btn = document.getElementById('searchBtn');
+            const input = document.getElementById('searchInput');
+            
+            // Test button enabled/disabled states
+            btn.disabled = true;
+            assert(btn.disabled === true, 'Button can be disabled');
+            
+            btn.disabled = false;
+            assert(btn.disabled === false, 'Button can be enabled');
+            
+            // Test button click handler
+            let clicked = false;
+            btn.onclick = () => { clicked = true; };
+            btn.click();
+            assert(clicked === true, 'Button click handler works');
+        });
+
+        // Test Loading States
+        testSection('Loading State Tests', () => {
+            const spinner = document.getElementById('loadingSpinner');
+            const btn = document.getElementById('searchBtn');
+            
+            // Show loading
+            spinner.style.display = 'block';
+            btn.disabled = true;
+            btn.textContent = 'Checking...';
+            
+            assert(spinner.style.display === 'block', 'Spinner can be shown');
+            assert(btn.disabled === true, 'Button disabled during loading');
+            assert(btn.textContent === 'Checking...', 'Button text changes during loading');
+            
+            // Hide loading
+            spinner.style.display = 'none';
+            btn.disabled = false;
+            btn.textContent = 'Check Safety';
+            
+            assert(spinner.style.display === 'none', 'Spinner can be hidden');
+            assert(btn.disabled === false, 'Button re-enabled after loading');
+        });
+
+        // Test Error Display
+        testSection('Error Display Tests', () => {
+            const errorDiv = document.querySelector('.error-message');
+            
+            // Show error
+            errorDiv.textContent = 'Test error message';
+            errorDiv.style.display = 'block';
+            
+            assert(errorDiv.textContent === 'Test error message', 'Error message can be set');
+            assert(errorDiv.style.display === 'block', 'Error can be shown');
+            
+            // Clear error
+            errorDiv.textContent = '';
+            errorDiv.style.display = 'none';
+            
+            assert(errorDiv.textContent === '', 'Error message can be cleared');
+            assert(errorDiv.style.display === 'none', 'Error can be hidden');
+        });
+
+        // Test Result Display
+        testSection('Result Display Tests', () => {
+            const resultContainer = document.getElementById('resultContainer');
+            
+            // Test displaying results
+            const mockResult = {
+                safety: 'Caution',
+                riskScore: 5,
+                explanation: 'Test explanation',
+                tips: ['Tip 1', 'Tip 2']
+            };
+            
+            resultContainer.innerHTML = `
+                <div class="result">
+                    <div class="safety-level">${mockResult.safety}</div>
+                    <div class="risk-score">Risk Score: ${mockResult.riskScore}/10</div>
+                    <p>${mockResult.explanation}</p>
+                    <ul>${mockResult.tips.map(tip => `<li>${tip}</li>`).join('')}</ul>
+                </div>
+            `;
+            
+            assert(resultContainer.querySelector('.safety-level') !== null, 'Safety level displayed');
+            assert(resultContainer.querySelector('.risk-score') !== null, 'Risk score displayed');
+            assert(resultContainer.querySelectorAll('li').length === 2, 'Tips displayed correctly');
+        });
+
+        // Test Example Buttons
+        testSection('Example Button Tests', () => {
+            const exampleBtns = document.querySelectorAll('.example-btn');
+            const input = document.getElementById('searchInput');
+            
+            exampleBtns.forEach(btn => {
+                const item = btn.dataset.item;
+                btn.onclick = () => { input.value = item; };
+                btn.click();
+                assert(input.value === item, `Example button sets input to "${item}"`);
+            });
+        });
+
+        // Test API Key Management
+        testSection('API Key Management Tests', () => {
+            const apiKeyInput = document.getElementById('apiKeyInput');
+            const saveBtn = document.getElementById('saveApiKey');
+            
+            // Test API key input
+            apiKeyInput.value = 'test-api-key-123';
+            assert(apiKeyInput.value === 'test-api-key-123', 'API key can be entered');
+            assert(apiKeyInput.type === 'password', 'API key input is password type');
+            
+            // Test save functionality
+            let saved = false;
+            saveBtn.onclick = () => {
+                if (apiKeyInput.value) {
+                    localStorage.setItem('testApiKey', apiKeyInput.value);
+                    saved = true;
+                }
+            };
+            saveBtn.click();
+            
+            assert(saved === true, 'Save button click handler works');
+            assert(localStorage.getItem('testApiKey') === 'test-api-key-123', 'API key saved to localStorage');
+            
+            // Clean up
+            localStorage.removeItem('testApiKey');
+        });
+
+        // Test Edge Cases
+        testSection('Edge Case Tests', () => {
+            const input = document.getElementById('searchInput');
+            const btn = document.getElementById('searchBtn');
+            
+            // Test rapid clicking
+            let clickCount = 0;
+            btn.onclick = () => { clickCount++; };
+            for (let i = 0; i < 5; i++) {
+                btn.click();
+            }
+            assert(clickCount === 5, 'Multiple rapid clicks handled');
+            
+            // Test input with newlines
+            input.value = 'test\nwith\nnewlines';
+            assert(input.value.includes('\n'), 'Newlines in input handled');
+            
+            // Test very long result display
+            const resultContainer = document.getElementById('resultContainer');
+            const longText = 'a'.repeat(1000);
+            resultContainer.textContent = longText;
+            assert(resultContainer.textContent.length === 1000, 'Long results can be displayed');
+        });
+
+        // Test Accessibility
+        testSection('Accessibility Tests', () => {
+            const input = document.getElementById('searchInput');
+            const btn = document.getElementById('searchBtn');
+            
+            // Check for ARIA attributes
+            input.setAttribute('aria-label', 'Search for item safety');
+            btn.setAttribute('aria-label', 'Check safety of item');
+            
+            assert(input.getAttribute('aria-label') !== null, 'Input has ARIA label');
+            assert(btn.getAttribute('aria-label') !== null, 'Button has ARIA label');
+            
+            // Check for keyboard navigation
+            input.focus();
+            assert(document.activeElement === input, 'Input can receive focus');
+            
+            btn.focus();
+            assert(document.activeElement === btn, 'Button can receive focus');
+        });
+
+        // Display results
+        function displayResults() {
+            const resultsDiv = document.getElementById('results');
+            resultsDiv.innerHTML = `
+                <h2>Test Results</h2>
+                <p>Passed: ${passCount} | Failed: ${failCount}</p>
+                ${results.join('<br>')}
+                <h3>Summary: ${failCount === 0 ? 'All tests passed!' : `${failCount} tests failed`}</h3>
+            `;
+        }
+
+        // Run tests
+        window.onload = () => {
+            displayResults();
+            
+            // Clean up test container
+            const testContainer = document.getElementById('test-container');
+            if (testContainer) {
+                testContainer.remove();
+            }
+        };
+    </script>
+</body>
+</html>

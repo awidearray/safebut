@@ -211,10 +211,14 @@ class PregnancySafetyChecker {
                         'Authorization': `Bearer ${authToken}`
                     },
                     body: JSON.stringify(profile)
-                }).catch(() => {});
+                }).catch((error) => {
+                    console.warn('Failed to sync profile to server:', error.message);
+                    // Profile already saved locally, so this is non-critical
+                });
             }
-        } catch (_) {
-            // Ignore network errors; local save already succeeded
+        } catch (error) {
+            console.warn('Error saving profile to backend:', error.message);
+            // Local save already succeeded, so this is non-critical
         }
         
         // Show success message

@@ -4,6 +4,8 @@ class BabyMonitor {
         this.monitoringData = null;
         this.charts = {};
         this.refreshInterval = null;
+        this.owletService = null;
+        this.owletConnected = false;
         this.init();
     }
     
@@ -18,17 +20,157 @@ class BabyMonitor {
             return;
         }
         
+        // Initialize Owlet service
+        this.owletService = new OwletService();
+        this.owletService.currentBabyId = this.babyId;
+        
         // Initialize tabs
         this.initializeTabs();
         
         // Initialize forms
         this.initializeForms();
         
+        // Initialize Owlet if credentials exist
+        await this.initializeOwlet();
+        
         // Load dashboard data
         await this.loadDashboard();
         
         // Set up auto-refresh
         this.refreshInterval = setInterval(() => this.loadDashboard(), 60000); // Refresh every minute
+    }
+    
+    async initializeOwlet() {
+        const credentials = this.owletService.getStoredCredentials(this.babyId);
+        if (credentials) {
+            const result = await this.owletService.authenticate(credentials.email, credentials.password);
+            if (result.success) {
+                this.owletConnected = true;
+                this.updateOwletStatus('Connected');
+                document.getElementById('owletConnection').style.display = 'block';
+                document.getElementById('owletSetup').style.display = 'none';
+                document.getElementById('owletDisconnect').style.display = 'block';
+                
+                // Start polling for real-time data
+                const pollingInterval = localStorage.getItem(`owlet_polling_${this.babyId}`) || 5;
+                this.owletService.startPolling((data) => {
+                    this.updateOwletDisplay(data);
+                }, parseInt(pollingInterval));
+            } else {
+                this.updateOwletStatus('Authentication Failed');
+            }
+        }
+    }
+    
+    updateOwletStatus(status) {
+        const statusEl = document.getElementById('owletStatus');
+        statusEl.textContent = status;
+        
+        if (status === 'Connected') {
+            statusEl.style.background = '#4caf50';
+        } else if (status === 'Authentication Failed' || status === 'Error') {
+            statusEl.style.background = '#f44336';
+        } else {
+            statusEl.style.background = 'rgba(255,255,255,0.2)';
+        }
+    }
+    
+    updateOwletDisplay(data) {
+        if (!data) return;
+        
+        // Update heart rate
+        const hrEl = document.getElementById('owletHeartRate');
+        hrEl.textContent = data.heartRate.value ? `${data.heartRate.value} bpm` : '-- bpm';
+        hrEl.className = `vital-value ${this.getVitalClass(data.heartRate.status)}`;
+        
+        // Update oxygen
+        const o2El = document.getElementById('owletOxygen');
+        o2El.textContent = data.oxygenSaturation.value ? `${data.oxygenSaturation.value}%` : '--%';
+        o2El.className = `vital-value ${this.getVitalClass(data.oxygenSaturation.status)}`;
+        
+        // Update temperature
+        const tempEl = document.getElementById('owletTemp');
+        tempEl.textContent = data.skinTemperature.value ? `${data.skinTemperature.value}°F` : '--°F';
+        tempEl.className = `vital-value ${this.getVitalClass(data.skinTemperature.status)}`;
+        
+        // Update battery
+        const batteryEl = document.getElementById('owletBattery');
+        batteryEl.textContent = `${data.batteryLevel.value}%${data.batteryLevel.charging ? ' ⚡' : ''}`;
+        batteryEl.className = data.batteryLevel.value < 20 ? 'vital-value vital-critical' : 'vital-value';
+        
+        // Update signal
+        document.getElementById('owletSignal').textContent = data.signalStrength.status;
+        
+        // Update sock status
+        let sockStatus = 'Disconnected';
+        if (data.sockStatus.connected) {
+            sockStatus = data.sockStatus.onFoot ? 'On Foot' : 'Connected';
+        }
+        document.getElementById('owletSockStatus').textContent = sockStatus;
+        
+        // Handle alerts
+        const activeAlerts = this.owletService.formatAlert(data.alerts);
+        if (activeAlerts.length > 0) {
+            document.getElementById('owletAlerts').style.display = 'block';
+            document.getElementById('owletAlertsList').innerHTML = activeAlerts
+                .map(alert => `<div style="margin: 5px 0;">• ${alert}</div>`)
+                .join('');
+            
+            // Update main alert count
+            const alertBadge = document.getElementById('alertCount');
+            alertBadge.textContent = activeAlerts.length;
+            alertBadge.style.display = 'block';
+            
+            // Play alert sound for critical alerts
+            const severity = this.owletService.getAlertSeverity(data.alerts);
+            if (severity === 'critical') {
+                this.playAlertSound();
+            }
+        } else {
+            document.getElementById('owletAlerts').style.display = 'none';
+        }
+        
+        // Also update main vitals display with Owlet data
+        if (data.heartRate.value) {
+            document.getElementById('heartRate').textContent = `${data.heartRate.value} bpm`;
+            document.getElementById('heartRate').className = `vital-value ${this.getVitalClass(data.heartRate.status)}`;
+        }
+        if (data.oxygenSaturation.value) {
+            document.getElementById('oxygenSat').textContent = `${data.oxygenSaturation.value}%`;
+            document.getElementById('oxygenSat').className = `vital-value ${this.getVitalClass(data.oxygenSaturation.status)}`;
+        }
+        if (data.skinTemperature.value) {
+            document.getElementById('temperature').textContent = `${data.skinTemperature.value}°F`;
+            document.getElementById('temperature').className = `vital-value ${this.getVitalClass(data.skinTemperature.status)}`;
+        }
+        
+        document.getElementById('lastVitalTime').textContent = `Updated: ${new Date(data.lastUpdated).toLocaleTimeString()}`;
+    }
+    
+    getVitalClass(status) {
+        switch(status) {
+            case 'normal': return 'vital-normal';
+            case 'high':
+            case 'low': return 'vital-warning';
+            case 'critical': return 'vital-critical';
+            default: return '';
+        }
+    }
+    
+    playAlertSound() {
+        // Create a simple beep sound
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+        
+        oscillator.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+        
+        oscillator.frequency.value = 800;
+        gainNode.gain.value = 0.3;
+        
+        oscillator.start();
+        oscillator.stop(audioContext.currentTime + 0.2);
     }
     
     initializeTabs() {
@@ -916,6 +1058,92 @@ async function saveNotes() {
     const monitor = window.babyMonitor;
     const notes = document.getElementById('dailyNotes').value;
     await monitor.saveDailyNotes(notes);
+}
+
+// Owlet Integration Functions
+function showOwletSetup() {
+    showModal('owletSetupModal');
+    
+    // Initialize the form submission
+    const form = document.getElementById('owletSetupForm');
+    form.onsubmit = async (e) => {
+        e.preventDefault();
+        await connectOwlet();
+    };
+}
+
+async function connectOwlet() {
+    const monitor = window.babyMonitor;
+    const email = document.getElementById('owletEmail').value;
+    const password = document.getElementById('owletPassword').value;
+    const pollingInterval = document.getElementById('owletPolling').value;
+    
+    // Show loading state
+    monitor.updateOwletStatus('Connecting...');
+    
+    try {
+        // Authenticate with Owlet
+        const result = await monitor.owletService.authenticate(email, password);
+        
+        if (result.success) {
+            // Save credentials
+            monitor.owletService.saveCredentials(monitor.babyId, email, password);
+            localStorage.setItem(`owlet_polling_${monitor.babyId}`, pollingInterval);
+            
+            // Update UI
+            monitor.owletConnected = true;
+            monitor.updateOwletStatus('Connected');
+            document.getElementById('owletConnection').style.display = 'block';
+            document.getElementById('owletSetup').style.display = 'none';
+            document.getElementById('owletDisconnect').style.display = 'block';
+            
+            // Start polling
+            monitor.owletService.startPolling((data) => {
+                monitor.updateOwletDisplay(data);
+            }, parseInt(pollingInterval));
+            
+            // Close modal
+            closeModal('owletSetupModal');
+            
+            monitor.showNotification('Owlet Smart Sock connected successfully!', 'success');
+        } else {
+            monitor.updateOwletStatus('Connection Failed');
+            monitor.showNotification('Failed to connect to Owlet. Please check your credentials.', 'error');
+        }
+    } catch (error) {
+        console.error('Owlet connection error:', error);
+        monitor.updateOwletStatus('Error');
+        monitor.showNotification('Error connecting to Owlet: ' + error.message, 'error');
+    }
+}
+
+function disconnectOwlet() {
+    const monitor = window.babyMonitor;
+    
+    if (confirm('Are you sure you want to disconnect the Owlet Smart Sock?')) {
+        // Stop polling
+        monitor.owletService.stopPolling();
+        
+        // Clear credentials
+        monitor.owletService.clearCredentials(monitor.babyId);
+        
+        // Update UI
+        monitor.owletConnected = false;
+        monitor.updateOwletStatus('Not Connected');
+        document.getElementById('owletConnection').style.display = 'none';
+        document.getElementById('owletSetup').style.display = 'block';
+        document.getElementById('owletDisconnect').style.display = 'none';
+        
+        // Clear display
+        document.getElementById('owletHeartRate').textContent = '-- bpm';
+        document.getElementById('owletOxygen').textContent = '--%';
+        document.getElementById('owletTemp').textContent = '--°F';
+        document.getElementById('owletBattery').textContent = '--%';
+        document.getElementById('owletSignal').textContent = '--';
+        document.getElementById('owletSockStatus').textContent = '--';
+        
+        monitor.showNotification('Owlet Smart Sock disconnected', 'info');
+    }
 }
 
 // Initialize the monitor when page loads
