@@ -490,10 +490,24 @@ app.post('/api/payment/create-checkout', authenticateUser, async (req, res) => {
     }
 });
 
-// Mount route modules
-app.use('/api/auth', require('./routes/auth'));
-app.use('/api/payment', require('./routes/payment'));
-app.use('/api/affiliate', require('./routes/affiliate'));
+// Mount route modules safely
+try {
+    app.use('/api/auth', require('./routes/auth'));
+} catch (error) {
+    logger.warn('Auth routes not available:', error.message);
+}
+
+try {
+    app.use('/api/payment', require('./routes/payment'));
+} catch (error) {
+    logger.warn('Payment routes not available:', error.message);
+}
+
+try {
+    app.use('/api/affiliate', require('./routes/affiliate'));
+} catch (error) {
+    logger.warn('Affiliate routes not available:', error.message);
+}
 
 // 404 handler
 app.use((req, res) => {
