@@ -6,23 +6,70 @@ const axios = require('axios');
 const mongoose = require('mongoose');
 const session = require('express-session');
 const MongoStore = require('connect-mongo');
+const jwt = require('jsonwebtoken');
 const User = require('./models/User');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Simple in-memory rate limiter
+const rateLimitMap = new Map();
+const RATE_LIMIT_WINDOW = 60000; // 1 minute
+const RATE_LIMIT_MAX_REQUESTS = 10; // 10 requests per minute
+
+const rateLimit = (req, res, next) => {
+    const ip = req.ip || req.connection.remoteAddress;
+    const now = Date.now();
+    
+    if (!rateLimitMap.has(ip)) {
+        rateLimitMap.set(ip, { count: 1, resetTime: now + RATE_LIMIT_WINDOW });
+        return next();
+    }
+    
+    const limit = rateLimitMap.get(ip);
+    
+    if (now > limit.resetTime) {
+        limit.count = 1;
+        limit.resetTime = now + RATE_LIMIT_WINDOW;
+        return next();
+    }
+    
+    if (limit.count >= RATE_LIMIT_MAX_REQUESTS) {
+        return res.status(429).json({ 
+            error: 'Too many requests. Please wait a minute and try again.' 
+        });
+    }
+    
+    limit.count++;
+    next();
+};
+
+// Clean up old entries every 5 minutes
+setInterval(() => {
+    const now = Date.now();
+    for (const [ip, limit] of rateLimitMap.entries()) {
+        if (now > limit.resetTime + RATE_LIMIT_WINDOW) {
+            rateLimitMap.delete(ip);
+        }
+    }
+}, 5 * 60000);
+
 // Behind a proxy (e.g., Vercel/Heroku), trust proxy to get correct protocol/host
 app.set('trust proxy', true);
 
 // Connect to MongoDB (support lowercase env var too)
-mongoose.connect(process.env.MONGODB_URI || process.env.mongodb_uri || 'mongodb://localhost:27017/safematernity');
+mongoose.connect(process.env.MONGODB_URI || process.env.mongodb_uri || 'mongodb://localhost:27017/safematernity')
+    .catch(err => {
+        console.warn('MongoDB connection failed, running without database:', err.message);
+        console.warn('Note: User authentication features will not work without MongoDB');
+    });
 
 mongoose.connection.on('connected', () => {
     console.log('Connected to MongoDB');
 });
 
 mongoose.connection.on('error', (err) => {
-    console.error('MongoDB connection error:', err);
+    console.error('MongoDB connection error:', err.message);
 });
 
 // Simple in-memory cache
@@ -33,20 +80,26 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
-// Session middleware with MongoDB store
-app.use(session({
-    secret: process.env.SESSION_SECRET || 'your-secret-key-change-this',
+// Session middleware with memory store (fallback when MongoDB is not available)
+const sessionConfig = {
+    secret: process.env.SESSION_SECRET || (() => { throw new Error('SESSION_SECRET environment variable is required'); })(),
     resave: false,
     saveUninitialized: false,
-    store: MongoStore.create({
-        mongoUrl: process.env.MONGODB_URI || process.env.mongodb_uri || 'mongodb://localhost:27017/safematernity',
-        touchAfter: 24 * 3600 // Lazy session update (once per 24 hours unless session data changes)
-    }),
     cookie: { 
         secure: false, // Set to true if using HTTPS
         maxAge: 24 * 60 * 60 * 1000 // 24 hours
     }
-}));
+};
+
+// Only use MongoStore if MongoDB is connected
+if (mongoose.connection.readyState === 1) {
+    sessionConfig.store = MongoStore.create({
+        mongoUrl: process.env.MONGODB_URI || process.env.mongodb_uri || 'mongodb://localhost:27017/safematernity',
+        touchAfter: 24 * 3600 // Lazy session update (once per 24 hours unless session data changes)
+    });
+}
+
+app.use(session(sessionConfig));
 
 // Add CSP headers middleware
 app.use((req, res, next) => {
@@ -92,18 +145,57 @@ const authenticateUser = async (req, res, next) => {
         return res.status(401).json({ error: 'No token provided' });
     }
     
+    // First try JWT validation
+    const jwtSecret = process.env.JWT_SECRET;
+    if (!jwtSecret) {
+        console.error('JWT_SECRET not configured, authentication disabled');
+        return res.status(503).json({ error: 'Authentication service unavailable' });
+    }
+    
     try {
-        const user = await User.findOne({ 'activeSessions.token': token });
-        if (!user) {
-            return res.status(401).json({ error: 'Invalid token' });
+        // Try to verify as JWT first
+        const decoded = jwt.verify(token, jwtSecret);
+        
+        // Check if MongoDB is connected to fetch full user data
+        if (mongoose.connection.readyState === 1) {
+            try {
+                const user = await User.findById(decoded.userId || decoded.id);
+                if (user) {
+                    req.userId = user._id;
+                    req.user = user;
+                    return next();
+                }
+            } catch (dbError) {
+                console.error('Database lookup failed:', dbError.message);
+            }
         }
         
-        req.userId = user._id;
-        req.user = user;
-        next();
-    } catch (error) {
-        console.error('Auth error:', error);
-        res.status(500).json({ error: 'Authentication failed' });
+        // Fall back to decoded JWT data if DB unavailable
+        req.userId = decoded.userId || decoded.id;
+        req.user = {
+            _id: decoded.userId || decoded.id,
+            email: decoded.email,
+            isPremium: decoded.isPremium || false
+        };
+        return next();
+        
+    } catch (jwtError) {
+        // JWT validation failed, try legacy session token if MongoDB connected
+        if (mongoose.connection.readyState === 1) {
+            try {
+                const user = await User.findOne({ 'activeSessions.token': token });
+                if (user) {
+                    req.userId = user._id;
+                    req.user = user;
+                    return next();
+                }
+            } catch (dbError) {
+                console.error('Legacy token lookup failed:', dbError.message);
+            }
+        }
+        
+        // All validation methods failed
+        return res.status(401).json({ error: 'Invalid or expired token' });
     }
 };
 
@@ -167,19 +259,63 @@ app.get('/logo.svg', (req, res) => {
     res.sendFile(path.join(__dirname, 'logo.svg'));
 });
 
-app.post('/api/check-safety', async (req, res) => {
+// Health check endpoint
+app.get('/api/health', (req, res) => {
+    const health = {
+        status: 'ok',
+        timestamp: new Date().toISOString(),
+        uptime: process.uptime(),
+        environment: process.env.NODE_ENV || 'development',
+        mongodb: {
+            connected: mongoose.connection.readyState === 1,
+            state: ['disconnected', 'connected', 'connecting', 'disconnecting'][mongoose.connection.readyState]
+        },
+        memory: process.memoryUsage(),
+        rateLimit: {
+            activeIPs: rateLimitMap.size,
+            maxRequests: RATE_LIMIT_MAX_REQUESTS,
+            windowMs: RATE_LIMIT_WINDOW
+        }
+    };
+    
+    // Return 503 if critical services are down
+    const statusCode = health.mongodb.connected || process.env.NODE_ENV === 'development' ? 200 : 503;
+    res.status(statusCode).json(health);
+});
+
+app.post('/api/check-safety', rateLimit, async (req, res) => {
     try {
         if (!process.env.SHROUD_API_KEY) {
             console.error('SHROUD_API_KEY is not set in environment variables');
             return res.status(500).json({ error: 'Shroud API key not configured' });
         }
 
-        console.log('API Key loaded:', process.env.SHROUD_API_KEY.substring(0, 10) + '...');
+        // API key is loaded but not logged for security
 
         const { item } = req.body;
         
+        // Validate input
+        if (!item || typeof item !== 'string') {
+            return res.status(400).json({ error: 'Invalid request: item is required and must be a string' });
+        }
+        
+        if (item.trim().length === 0) {
+            return res.status(400).json({ error: 'Invalid request: item cannot be empty' });
+        }
+        
+        if (item.length > 500) {
+            return res.status(400).json({ error: 'Invalid request: item too long (max 500 characters)' });
+        }
+        
+        // Sanitize input to prevent XSS
+        const sanitizedItem = item
+            .replace(/[<>]/g, '') // Remove HTML brackets
+            .replace(/javascript:/gi, '') // Remove javascript: protocol
+            .replace(/on\w+\s*=/gi, '') // Remove event handlers
+            .trim();
+        
         // Check cache first
-        const cacheKey = item.toLowerCase();
+        const cacheKey = sanitizedItem.toLowerCase();
         const cached = responseCache.get(cacheKey);
         
         if (cached && (Date.now() - cached.timestamp < CACHE_DURATION)) {
@@ -187,8 +323,18 @@ app.post('/api/check-safety', async (req, res) => {
             return res.json(cached.data);
         }
 
-        // Get user profile for preferences (server-side defaults to empty)
-        const profile = {};
+        // Get user profile for preferences from session or request
+        let profile = {};
+        
+        // Try to get profile from session first
+        if (req.session && req.session.profile) {
+            profile = req.session.profile;
+        }
+        // Fall back to checking if user sent preferences in request
+        else if (req.body.preferences) {
+            profile = { preferences: req.body.preferences };
+        }
+        
         let preferenceContext = '';
         
         if (profile.preferences) {
@@ -242,7 +388,7 @@ app.post('/api/check-safety', async (req, res) => {
         // Local server: support dual output if the caller is premium via session
         const isPremium = req.session?.userId ? true : false; // local dev heuristic
         const prompt = isPremium
-            ? `Provide a concise, dual safety assessment of "${item}" for both pregnancy and breastfeeding.${preferenceContext}
+            ? `Provide a concise, dual safety assessment of "${sanitizedItem}" for both pregnancy and breastfeeding.${preferenceContext}
 
 Respond EXACTLY in this structured format:
 PREGNANCY_RISK_SCORE: [1-10]
@@ -260,7 +406,7 @@ WHY: [1 sentence]
 TIPS:
 - [short tip 1]
 - [short tip 2]`
-            : `Is "${item}" safe during pregnancy?${preferenceContext} Give risk score 1-10 (1=safest, 10=most dangerous). Follow user preferences for units and style. Be brief:
+            : `Is "${sanitizedItem}" safe during pregnancy?${preferenceContext} Give risk score 1-10 (1=safest, 10=most dangerous). Follow user preferences for units and style. Be brief:
 RISK_SCORE: [1-10]
 SAFETY: [Safe/Caution/Avoid]
 WHY: [1 sentence explanation]

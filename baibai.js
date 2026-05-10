@@ -154,6 +154,9 @@ class BaibaiDoula {
                     ${baby.length ? `<p>Length: ${baby.length.value} ${baby.length.unit}</p>` : ''}
                 </div>
                 <div class="profile-actions">
+                    <button onclick="window.location.href='/baby-monitor.html?babyId=${baby.id}'" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none; padding: 8px 16px; border-radius: 5px;">
+                        🏥 Monitor Health
+                    </button>
                     <button onclick="baibaiApp.editBaby('${baby.id}')">✏️ Edit</button>
                     <button onclick="baibaiApp.deleteBaby('${baby.id}')" class="delete-btn">🗑️ Delete</button>
                 </div>

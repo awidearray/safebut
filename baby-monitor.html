@@ -401,6 +401,56 @@
             </button>
         </div>
         
+        <!-- Owlet Integration Section -->
+        <div id="owletSection" style="margin-bottom: 20px;">
+            <div class="monitor-card" style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);">
+                <div class="card-header" style="color: white;">
+                    <span class="card-title">🦉 Owlet Smart Sock</span>
+                    <span id="owletStatus" style="padding: 5px 10px; background: rgba(255,255,255,0.2); border-radius: 20px; font-size: 14px;">Not Connected</span>
+                </div>
+                <div id="owletConnection" style="display: none;">
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 15px;">
+                        <div class="vital-sign" style="background: rgba(255,255,255,0.9);">
+                            <span style="font-size: 12px;">❤️ Heart Rate</span>
+                            <span class="vital-value" id="owletHeartRate">-- bpm</span>
+                        </div>
+                        <div class="vital-sign" style="background: rgba(255,255,255,0.9);">
+                            <span style="font-size: 12px;">💨 Oxygen</span>
+                            <span class="vital-value" id="owletOxygen">-- %</span>
+                        </div>
+                        <div class="vital-sign" style="background: rgba(255,255,255,0.9);">
+                            <span style="font-size: 12px;">🌡️ Skin Temp</span>
+                            <span class="vital-value" id="owletTemp">-- °F</span>
+                        </div>
+                        <div class="vital-sign" style="background: rgba(255,255,255,0.9);">
+                            <span style="font-size: 12px;">🔋 Battery</span>
+                            <span class="vital-value" id="owletBattery">-- %</span>
+                        </div>
+                        <div class="vital-sign" style="background: rgba(255,255,255,0.9);">
+                            <span style="font-size: 12px;">📶 Signal</span>
+                            <span class="vital-value" id="owletSignal">--</span>
+                        </div>
+                        <div class="vital-sign" style="background: rgba(255,255,255,0.9);">
+                            <span style="font-size: 12px;">👶 Sock Status</span>
+                            <span class="vital-value" id="owletSockStatus">--</span>
+                        </div>
+                    </div>
+                    <div id="owletAlerts" style="margin-top: 15px; display: none;">
+                        <div style="padding: 10px; background: rgba(255,255,255,0.9); border-radius: 8px; color: #333;">
+                            <strong>⚠️ Active Alerts:</strong>
+                            <div id="owletAlertsList" style="margin-top: 5px;"></div>
+                        </div>
+                    </div>
+                </div>
+                <div id="owletSetup" style="margin-top: 15px;">
+                    <button onclick="showOwletSetup()" style="width: 100%; padding: 12px; background: white; color: #333; border: none; border-radius: 8px; cursor: pointer;">Connect Owlet Smart Sock</button>
+                </div>
+                <div id="owletDisconnect" style="margin-top: 15px; display: none;">
+                    <button onclick="disconnectOwlet()" style="width: 100%; padding: 12px; background: rgba(255,255,255,0.2); color: white; border: 1px solid white; border-radius: 8px; cursor: pointer;">Disconnect Owlet</button>
+                </div>
+            </div>
+        </div>
+        
         <!-- Dashboard Cards -->
         <div class="dashboard-grid">
             <!-- Current Vitals Card -->
@@ -788,6 +838,51 @@
         </div>
     </div>
     
+    <!-- Owlet Setup Modal -->
+    <div id="owletSetupModal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2>🦉 Connect Owlet Smart Sock</h2>
+                <span class="close-btn" onclick="closeModal('owletSetupModal')">×</span>
+            </div>
+            <form id="owletSetupForm">
+                <div style="margin-bottom: 20px; padding: 15px; background: #f0f4ff; border-radius: 8px;">
+                    <p style="margin: 0;">The Owlet Smart Sock provides real-time monitoring of your baby's:</p>
+                    <ul style="margin: 10px 0 0 20px;">
+                        <li>Heart rate and oxygen levels</li>
+                        <li>Skin temperature</li>
+                        <li>Sleep quality and patterns</li>
+                        <li>Immediate alerts for any concerns</li>
+                    </ul>
+                </div>
+                <div class="input-group">
+                    <label>Owlet Account Email</label>
+                    <input type="email" id="owletEmail" required placeholder="your@email.com">
+                </div>
+                <div class="input-group">
+                    <label>Owlet Account Password</label>
+                    <input type="password" id="owletPassword" required>
+                </div>
+                <div class="input-group">
+                    <label>Polling Frequency (seconds)</label>
+                    <select id="owletPolling">
+                        <option value="5">5 seconds (recommended)</option>
+                        <option value="10">10 seconds</option>
+                        <option value="30">30 seconds</option>
+                        <option value="60">60 seconds</option>
+                    </select>
+                </div>
+                <div style="margin: 20px 0; padding: 10px; background: #fff3e0; border-radius: 8px;">
+                    <p style="margin: 0; font-size: 14px;">
+                        <strong>🔒 Security Note:</strong> Your Owlet credentials are encrypted and stored locally. They are never sent to our servers.
+                    </p>
+                </div>
+                <button type="submit" class="btn-primary" style="width: 100%;">Connect Owlet</button>
+            </form>
+        </div>
+    </div>
+    
+    <script src="owlet-service.js"></script>
     <script src="baby-monitor.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </body>
