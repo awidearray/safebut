@@ -2,7 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
-const User = require('../models/User');
+const { User, EmailLog, MagicLinkToken } = require('../models');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 
@@ -20,8 +20,8 @@ const transporter = nodemailer.createTransport({
     }
 });
 
-// In-memory storage for magic link tokens (in production, use Redis or database)
-const magicLinkTokens = new Map();
+// Note: Magic link tokens are now stored in MongoDB via MagicLinkToken model
+// This ensures tokens persist across serverless function invocations
 
 // Generate JWT token
 const generateToken = (userId) => {
@@ -30,41 +30,89 @@ const generateToken = (userId) => {
 
 // Request magic link
 router.post('/request-magic-link', async (req, res) => {
+    const requestId = crypto.randomBytes(8).toString('hex');
+    const startTime = Date.now();
+    
     try {
         const { email, referralCode } = req.body;
         
+        console.log(`[${requestId}] Magic link request initiated for email: ${email}`);
+        
         if (!email || !email.includes('@')) {
+            console.log(`[${requestId}] Invalid email format: ${email}`);
             return res.status(400).json({ success: false, error: 'Valid email required' });
         }
         
-        // Generate secure token
-        const token = crypto.randomBytes(32).toString('hex');
-        const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+        // Create and store token in database
+        const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.connection.remoteAddress;
+        const userAgent = req.headers['user-agent'];
         
-        // Store token with email, referral code, and expiration
-        magicLinkTokens.set(token, {
+        const tokenDoc = await MagicLinkToken.createToken(
             email,
-            referralCode: referralCode || null,
-            expires,
-            used: false
-        });
+            referralCode || null,
+            requestId,
+            ipAddress,
+            userAgent
+        );
+        
+        const token = tokenDoc.token;
+        const expires = tokenDoc.expires;
+        
+        console.log(`[${requestId}] Generated token: ${token.substring(0, 8)}...`);
+        console.log(`[${requestId}] Token expires at: ${expires.toISOString()}`);
+        console.log(`[${requestId}] Token stored in database with ID: ${tokenDoc._id}`);
         
         // Create magic link with correct base URL (production-safe)
         // Always use https://safe-maternity.com for production magic links
         const baseUrl = process.env.BASE_URL || 'https://safe-maternity.com';
         const magicLink = `${baseUrl}/auth/verify-magic-link?token=${token}`;
         
+        console.log(`[${requestId}] Magic link generated: ${magicLink.substring(0, 50)}...`);
+        
+        // Create email log entry
+        let emailLog = null;
+        try {
+            emailLog = await EmailLog.create({
+                requestId,
+                type: 'magic_link',
+                recipient: email,
+                subject: '🤰 Your Safe Maternity Login Link',
+                status: 'pending',
+                provider: 'brevo',
+                metadata: {
+                    from: process.env.SMTP_FROM || 'noreply@safe-maternity.com',
+                    magicLinkToken: tokenDoc.token,
+                    userAgent: req.headers['user-agent'],
+                    ipAddress: req.ip || req.headers['x-forwarded-for'] || req.connection.remoteAddress
+                }
+            });
+            console.log(`[${requestId}] Created email log entry: ${emailLog.id}`);
+        } catch (logError) {
+            console.error(`[${requestId}] Failed to create email log:`, logError);
+        }
+        
         // Send email via Brevo
         let emailSent = false;
+        let emailAttemptDetails = {};
+        
         if (process.env.SMTP_USER && process.env.SMTP_PASS) {
             try {
-                console.log('Attempting to send magic link email via Brevo to:', email);
-                console.log('SMTP Config:', {
+                const smtpConfig = {
                     host: process.env.SMTP_HOST || 'smtp-relay.brevo.com',
                     port: process.env.SMTP_PORT || 587,
                     from: process.env.SMTP_FROM || process.env.SMTP_USER || 'noreply@safe-maternity.com',
-                    user: process.env.SMTP_USER ? 'Configured' : 'Missing',
-                    pass: process.env.SMTP_PASS ? 'Configured' : 'Missing'
+                    user: process.env.SMTP_USER,
+                    pass: process.env.SMTP_PASS
+                };
+                
+                console.log(`[${requestId}] Attempting to send magic link email via Brevo`);
+                console.log(`[${requestId}] SMTP Config:`, {
+                    host: smtpConfig.host,
+                    port: smtpConfig.port,
+                    from: smtpConfig.from,
+                    user: smtpConfig.user ? `${smtpConfig.user.substring(0, 10)}...` : 'Missing',
+                    pass: smtpConfig.pass ? 'Configured' : 'Missing',
+                    to: email
                 });
                 
                 const mailOptions = {
@@ -170,28 +218,73 @@ www.safe-maternity.com
                     `.trim()
                 };
                 
+                console.log(`[${requestId}] Sending email with transporter...`);
+                const sendStartTime = Date.now();
+                
                 const info = await transporter.sendMail(mailOptions);
+                const sendDuration = Date.now() - sendStartTime;
+                
                 emailSent = true;
-                console.log('✅ Magic link email sent successfully via Brevo!');
-                console.log('Email info:', {
+                emailAttemptDetails = {
                     messageId: info.messageId,
                     accepted: info.accepted,
+                    rejected: info.rejected || [],
                     response: info.response,
-                    to: email
-                });
+                    envelope: info.envelope,
+                    duration: sendDuration
+                };
+                
+                console.log(`[${requestId}] ✅ Magic link email sent successfully via Brevo in ${sendDuration}ms`);
+                console.log(`[${requestId}] Email details:`, emailAttemptDetails);
+                console.log(`[${requestId}] Full Brevo response:`, JSON.stringify(info, null, 2));
+                
+                // Update email log
+                if (emailLog) {
+                    await emailLog.markAsSent(info.messageId, info.response, {
+                        accepted: info.accepted,
+                        rejected: info.rejected || [],
+                        envelope: info.envelope,
+                        response: info.response
+                    });
+                    emailLog.metadata.duration = sendDuration;
+                    await emailLog.save();
+                }
             } catch (emailError) {
-                console.error('❌ Failed to send email via Brevo:', emailError.message);
-                console.error('Full error:', emailError);
-                console.error('Current SMTP Config:', {
+                const errorDetails = {
+                    message: emailError.message,
+                    code: emailError.code,
+                    command: emailError.command,
+                    responseCode: emailError.responseCode,
+                    response: emailError.response,
+                    stack: process.env.NODE_ENV === 'development' ? emailError.stack : undefined
+                };
+                
+                console.error(`[${requestId}] ❌ Failed to send email via Brevo:`, errorDetails);
+                console.error(`[${requestId}] Current SMTP Config:`, {
                     host: process.env.SMTP_HOST || 'Not set',
                     port: process.env.SMTP_PORT || 'Not set', 
                     from: process.env.SMTP_FROM || 'Not set',
                     user: process.env.SMTP_USER ? 'Set' : 'Not set',
                     pass: process.env.SMTP_PASS ? 'Set' : 'Not set'
                 });
+                
+                // Store failed attempt for debugging
+                emailAttemptDetails = {
+                    error: errorDetails,
+                    timestamp: new Date().toISOString(),
+                    requestId
+                };
+                
+                // Update email log as failed
+                if (emailLog) {
+                    await emailLog.markAsFailed(emailError);
+                }
+                
                 return res.status(502).json({
                     success: false,
-                    error: 'Failed to send magic link email'
+                    error: 'Failed to send magic link email',
+                    requestId,
+                    details: process.env.NODE_ENV === 'development' ? errorDetails : undefined
                 });
             }
         } else {
@@ -208,18 +301,34 @@ www.safe-maternity.com
             console.log('To enable email sending, configure SMTP_USER and SMTP_PASS environment variables');
         }
         
+        const totalDuration = Date.now() - startTime;
+        console.log(`[${requestId}] Request completed in ${totalDuration}ms, emailSent: ${emailSent}`);
+        
         return res.json({
             success: emailSent,
-            message: process.env.NODE_ENV === 'production'
+            message: emailSent 
                 ? 'Magic link sent to your email. Check your inbox!'
-                : 'Magic link generated for development.',
-            // In development, return the link
-            ...(process.env.NODE_ENV === 'development' && { magicLink })
+                : 'Magic link generated but email service unavailable.',
+            requestId,
+            duration: totalDuration,
+            // In development, return additional debug info
+            ...(process.env.NODE_ENV === 'development' && { 
+                magicLink,
+                emailDetails: emailAttemptDetails
+            })
         });
         
     } catch (error) {
-        console.error('Magic link request error:', error);
-        res.status(500).json({ success: false, error: 'Failed to send magic link' });
+        const totalDuration = Date.now() - startTime;
+        console.error(`[${requestId}] Magic link request error after ${totalDuration}ms:`, error);
+        console.error(`[${requestId}] Stack trace:`, error.stack);
+        
+        res.status(500).json({ 
+            success: false, 
+            error: 'Failed to send magic link',
+            requestId,
+            message: error.message
+        });
     }
 });
 
@@ -240,51 +349,45 @@ router.get('/verify-magic-link', async (req, res) => {
             return res.redirect('/login?error=invalid_token');
         }
         
-        // Check if token exists and is valid
-        const tokenData = magicLinkTokens.get(token);
+        // Verify token from database
+        const verifyResult = await MagicLinkToken.verifyToken(token);
         
-        if (!tokenData) {
-            console.error('Token not found in storage:', token.substring(0, 8));
-            return res.redirect('/login?error=invalid_token');
+        if (!verifyResult.valid) {
+            console.error('Token verification failed:', token.substring(0, 8), verifyResult.error);
+            return res.redirect(`/login?error=${verifyResult.error}`);
         }
         
-        if (tokenData.used) {
-            console.error('Token already used:', token.substring(0, 8));
-            return res.redirect('/login?error=token_used');
-        }
+        const tokenData = verifyResult.data;
         
-        if (new Date() > tokenData.expires) {
-            console.error('Token expired:', token.substring(0, 8));
-            magicLinkTokens.delete(token);
-            return res.redirect('/login?error=token_expired');
-        }
-        
-        // Mark token as used
-        tokenData.used = true;
+        // Mark token as used in database
+        await MagicLinkToken.markAsUsed(token);
+        console.log('Token marked as used in database:', token.substring(0, 8));
         
         // Find or create user by email
-        let user = await User.findOne({ email: tokenData.email.toLowerCase() });
+        let user = await User.findByEmail(tokenData.email);
         let isNewUser = false;
         
         if (!user) {
             isNewUser = true;
             // Create new user with email
-            user = new User({
+            user = await User.create({
                 email: tokenData.email.toLowerCase(),
                 name: tokenData.email.split('@')[0], // Use email prefix as name
                 provider: 'email',
                 referredBy: tokenData.referralCode || null
             });
-            await user.save();
             console.log('Created new user:', user.email);
             
             // Handle referral if referralCode provided
             if (tokenData.referralCode) {
                 try {
-                    const referrer = await User.findOne({ affiliateCode: tokenData.referralCode });
+                    const referrer = await User.findOne({ 
+                        where: { affiliateCode: tokenData.referralCode } 
+                    });
                     if (referrer && referrer.isPremium) {
                         // Award points to referrer (10 points for signup)
-                        await referrer.addReferral(user, 10);
+                        referrer.affiliatePoints += 10;
+                        await referrer.save();
                         console.log(`Referral tracked: ${referrer.email} referred ${user.email}`);
                     } else {
                         console.log('Referral code invalid or referrer not premium:', tokenData.referralCode);
@@ -320,7 +423,7 @@ router.get('/verify-magic-link', async (req, res) => {
             // Save session with explicit save to ensure it persists
             req.session.token = jwtToken;
             req.session.sessionId = sessionId;
-            req.session.userId = user._id.toString();
+            req.session.userId = user.id.toString();
             req.session.userEmail = user.email;
             req.session.loginKeyType = 'email';
             req.session.loginKeyValue = tokenData.email;
@@ -346,8 +449,7 @@ router.get('/verify-magic-link', async (req, res) => {
         user.lastLogin = new Date();
         await user.save();
         
-        // Clean up the magic link token
-        magicLinkTokens.delete(token);
+        // Token cleanup is handled by MongoDB TTL index
         
         console.log('Magic link verified successfully, redirecting user:', user.email);
         
@@ -399,10 +501,10 @@ router.post('/ton-wallet', async (req, res) => {
         }
         
         // Find or create user based on TON wallet address
-        let user = await User.findOne({ tonWalletAddress: address });
+        let user = await User.findByTonWallet(address);
         
         if (!user) {
-            user = new User({
+            user = await User.create({
                 tonWalletAddress: address,
                 tonPublicKey: publicKey,
                 tonChain: chain,
@@ -410,7 +512,6 @@ router.post('/ton-wallet', async (req, res) => {
                 name: `TON User ${address.slice(0, 6)}...${address.slice(-4)}`,
                 isPremium: false // Default to free tier, can be updated after payment
             });
-            await user.save();
         }
         
         // Generate JWT token
@@ -436,7 +537,7 @@ router.post('/ton-wallet', async (req, res) => {
             // Update session
             req.session.token = token;
             req.session.sessionId = sessionId;
-            req.session.userId = user._id;
+            req.session.userId = user.id;
             
             // Update last login
             user.lastLogin = new Date();
@@ -552,7 +653,7 @@ router.post('/logout', async (req, res) => {
         
         // Remove session from user's active sessions
         if (userId && sessionId) {
-            const user = await User.findById(userId);
+            const user = await User.findByPk(userId);
             if (user) {
                 await user.removeSession(sessionId);
             }
@@ -583,7 +684,9 @@ router.get('/me', async (req, res) => {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        const user = await User.findById(decoded.userId).select('-searchHistory');
+        const user = await User.findByPk(decoded.userId, {
+            attributes: { exclude: ['searchHistory'] }
+        });
 
         if (!user) {
             return res.status(401).json({ authenticated: false });
@@ -597,7 +700,7 @@ router.get('/me', async (req, res) => {
         
         res.json({
             authenticated: true,
-            id: user._id,
+            id: user.id,
             name: user.name,
             email: user.email,
             profilePicture: user.profilePicture,
@@ -640,7 +743,7 @@ router.get('/sessions', async (req, res) => {
             return res.status(401).json({ error: 'Authentication required' });
         }
         
-        const user = await User.findById(userId);
+        const user = await User.findByPk(userId);
         
         if (!user) {
             return res.status(404).json({ error: 'User not found' });
@@ -687,7 +790,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
             return res.status(401).json({ error: 'Authentication required' });
         }
         
-        const user = await User.findById(userId);
+        const user = await User.findByPk(userId);
         
         if (!user) {
             return res.status(404).json({ error: 'User not found' });
@@ -725,7 +828,7 @@ router.post('/sessions/revoke-all', async (req, res) => {
             return res.status(401).json({ error: 'Authentication required' });
         }
         
-        const user = await User.findById(userId);
+        const user = await User.findByPk(userId);
         
         if (!user) {
             return res.status(404).json({ error: 'User not found' });
@@ -738,6 +841,298 @@ router.post('/sessions/revoke-all', async (req, res) => {
     } catch (error) {
         console.error('Revoke all sessions error:', error);
         res.status(500).json({ error: 'Failed to revoke sessions' });
+    }
+});
+
+// Email diagnostics endpoint (admin only)
+router.get('/email-diagnostics', async (req, res) => {
+    try {
+        const adminToken = req.query.token || req.headers['x-admin-token'];
+        
+        // Simple admin authentication - in production, use proper admin auth
+        if (process.env.NODE_ENV === 'production' && adminToken !== process.env.ADMIN_TOKEN) {
+            return res.status(403).json({ error: 'Unauthorized' });
+        }
+        
+        // Get magic link token stats from database
+        let tokenStats = {
+            total: 0,
+            active: 0,
+            expired: 0,
+            used: 0
+        };
+        let recentTokens = [];
+        
+        try {
+            const now = new Date();
+            tokenStats.total = await MagicLinkToken.countDocuments();
+            tokenStats.active = await MagicLinkToken.countDocuments({ 
+                expires: { $gt: now },
+                used: false
+            });
+            tokenStats.expired = await MagicLinkToken.countDocuments({ 
+                expires: { $lte: now }
+            });
+            tokenStats.used = await MagicLinkToken.countDocuments({ 
+                used: true
+            });
+            
+            // Get recent tokens
+            const tokens = await MagicLinkToken.find()
+                .sort({ createdAt: -1 })
+                .limit(10)
+                .lean();
+            
+            recentTokens = tokens.map(t => ({
+                token: t.token.substring(0, 8) + '...',
+                email: t.email,
+                requestId: t.requestId,
+                createdAt: t.createdAt,
+                expires: t.expires,
+                used: t.used,
+                expired: new Date() >= t.expires
+            }));
+        } catch (dbError) {
+            console.error('Failed to fetch token stats:', dbError);
+        }
+        
+        const diagnostics = {
+            timestamp: new Date().toISOString(),
+            environment: process.env.NODE_ENV,
+            configuration: {
+                smtp: {
+                    host: process.env.SMTP_HOST || 'Not configured',
+                    port: process.env.SMTP_PORT || 'Not configured',
+                    from: process.env.SMTP_FROM || 'Not configured',
+                    user: process.env.SMTP_USER ? `${process.env.SMTP_USER.substring(0, 15)}...` : 'Not configured',
+                    pass: process.env.SMTP_PASS ? 'Configured' : 'Not configured',
+                    secure: false,
+                    tls: true
+                },
+                baseUrl: process.env.BASE_URL || 'https://safe-maternity.com',
+                jwtSecret: process.env.JWT_SECRET ? 'Configured' : 'Not configured',
+                sessionSecret: process.env.SESSION_SECRET ? 'Configured' : 'Not configured'
+            },
+            magicLinkTokens: tokenStats,
+            recentTokens: recentTokens,
+            transporterStatus: 'Unknown',
+            testResults: {}
+        };
+        
+        // Test transporter connection
+        try {
+            console.log('Testing SMTP connection for diagnostics...');
+            await transporter.verify();
+            diagnostics.transporterStatus = 'Connected';
+            diagnostics.testResults.smtpConnection = {
+                success: true,
+                message: 'SMTP connection verified successfully'
+            };
+        } catch (verifyError) {
+            diagnostics.transporterStatus = 'Failed';
+            diagnostics.testResults.smtpConnection = {
+                success: false,
+                error: verifyError.message,
+                code: verifyError.code,
+                command: verifyError.command
+            };
+        }
+        
+        // Check for common issues
+        diagnostics.issues = [];
+        
+        if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
+            diagnostics.issues.push({
+                severity: 'critical',
+                issue: 'SMTP credentials not configured',
+                solution: 'Set SMTP_USER and SMTP_PASS environment variables'
+            });
+        }
+        
+        if (!process.env.JWT_SECRET) {
+            diagnostics.issues.push({
+                severity: 'critical',
+                issue: 'JWT_SECRET not configured',
+                solution: 'Set JWT_SECRET environment variable'
+            });
+        }
+        
+        const fromDomain = (process.env.SMTP_FROM || '').split('@')[1];
+        const baseUrlDomain = (process.env.BASE_URL || '').replace(/https?:\/\//, '').replace(/\/.*/,'');
+        
+        if (fromDomain && baseUrlDomain && fromDomain !== baseUrlDomain && !fromDomain.includes(baseUrlDomain)) {
+            diagnostics.issues.push({
+                severity: 'warning',
+                issue: `Domain mismatch: FROM address uses ${fromDomain} but BASE_URL uses ${baseUrlDomain}`,
+                solution: 'Use matching domains or verify sender domain in Brevo',
+                current: {
+                    from: process.env.SMTP_FROM,
+                    baseUrl: process.env.BASE_URL
+                }
+            });
+        }
+        
+        if (process.env.SMTP_FROM && !process.env.SMTP_FROM.includes('@')) {
+            diagnostics.issues.push({
+                severity: 'critical',
+                issue: 'Invalid SMTP_FROM email address',
+                solution: 'Set a valid email address for SMTP_FROM'
+            });
+        }
+        
+        // Database usage
+        diagnostics.memory = {
+            magicLinkTokensInDB: tokenStats.total,
+            recommendation: 'Magic link tokens are now stored in MongoDB for serverless compatibility'
+        };
+        
+        // Email logs statistics
+        try {
+            const emailStats = await EmailLog.getStats(24); // Last 24 hours
+            diagnostics.emailStats = {
+                last24Hours: emailStats,
+                recentFailures: await EmailLog.getFailedLogs(1), // Last hour
+                totalLogsInDB: await EmailLog.countDocuments()
+            };
+            
+            // Get recent email attempts
+            const recentLogs = await EmailLog.getRecentLogs(10);
+            diagnostics.recentEmailAttempts = recentLogs.map(log => ({
+                requestId: log.requestId,
+                recipient: log.recipient,
+                status: log.status,
+                messageId: log.messageId,
+                error: log.error ? log.error.message : null,
+                createdAt: log.createdAt,
+                duration: log.metadata?.duration
+            }));
+        } catch (dbError) {
+            console.error('Failed to fetch email logs:', dbError);
+            diagnostics.emailStats = { error: 'Failed to fetch email statistics' };
+        }
+        
+        res.json(diagnostics);
+        
+    } catch (error) {
+        console.error('Email diagnostics error:', error);
+        res.status(500).json({ 
+            error: 'Failed to run diagnostics',
+            message: error.message
+        });
+    }
+});
+
+// Send test email directly (admin only)
+router.post('/send-test-email', async (req, res) => {
+    try {
+        const { to, adminToken } = req.body;
+        
+        // Admin authentication
+        if (process.env.NODE_ENV === 'production' && adminToken !== process.env.ADMIN_TOKEN) {
+            return res.status(403).json({ error: 'Unauthorized' });
+        }
+        
+        if (!to || !to.includes('@')) {
+            return res.status(400).json({ error: 'Valid email address required' });
+        }
+        
+        const requestId = crypto.randomBytes(8).toString('hex');
+        console.log(`[${requestId}] Admin test email requested to: ${to}`);
+        
+        const testToken = crypto.randomBytes(32).toString('hex');
+        const baseUrl = process.env.BASE_URL || 'https://safe-maternity.com';
+        const testMagicLink = `${baseUrl}/auth/verify-magic-link?token=${testToken}&test=true`;
+        
+        const mailOptions = {
+            from: `"Safe Maternity Test" <${process.env.SMTP_FROM || 'noreply@safe-maternity.com'}>`,
+            to: to,
+            subject: `[TEST] Safe Maternity Email Diagnostics - ${new Date().toISOString()}`,
+            html: `
+                <!DOCTYPE html>
+                <html>
+                <head>
+                    <meta charset="UTF-8">
+                    <title>Safe Maternity Email Test</title>
+                </head>
+                <body style="font-family: Arial, sans-serif; padding: 20px;">
+                    <div style="max-width: 600px; margin: 0 auto; border: 2px solid #667eea; padding: 20px; border-radius: 10px;">
+                        <h2 style="color: #667eea;">Safe Maternity Email Diagnostics Test</h2>
+                        <p><strong>Request ID:</strong> ${requestId}</p>
+                        <p><strong>Timestamp:</strong> ${new Date().toISOString()}</p>
+                        <p><strong>Environment:</strong> ${process.env.NODE_ENV}</p>
+                        <hr style="margin: 20px 0;">
+                        <h3>Configuration Details:</h3>
+                        <ul>
+                            <li><strong>SMTP Host:</strong> ${process.env.SMTP_HOST || 'Not configured'}</li>
+                            <li><strong>SMTP Port:</strong> ${process.env.SMTP_PORT || 'Not configured'}</li>
+                            <li><strong>From Address:</strong> ${process.env.SMTP_FROM || 'Not configured'}</li>
+                            <li><strong>Base URL:</strong> ${baseUrl}</li>
+                        </ul>
+                        <hr style="margin: 20px 0;">
+                        <h3>Test Magic Link:</h3>
+                        <p>The following is a TEST magic link (not functional):</p>
+                        <a href="${testMagicLink}" style="display: inline-block; padding: 10px 20px; background: #667eea; color: white; text-decoration: none; border-radius: 5px;">
+                            Test Magic Link
+                        </a>
+                        <p style="margin-top: 10px; font-size: 12px; color: #666;">
+                            Link URL: ${testMagicLink}
+                        </p>
+                        <hr style="margin: 20px 0;">
+                        <p style="color: #666; font-size: 14px;">
+                            This is a diagnostic email to verify email delivery functionality. 
+                            If you received this email, the SMTP configuration is working correctly.
+                        </p>
+                    </div>
+                </body>
+                </html>
+            `,
+            text: `Safe Maternity Email Diagnostics Test
+            
+Request ID: ${requestId}
+Timestamp: ${new Date().toISOString()}
+Environment: ${process.env.NODE_ENV}
+
+Configuration:
+- SMTP Host: ${process.env.SMTP_HOST || 'Not configured'}
+- SMTP Port: ${process.env.SMTP_PORT || 'Not configured'}
+- From Address: ${process.env.SMTP_FROM || 'Not configured'}
+- Base URL: ${baseUrl}
+
+Test Magic Link: ${testMagicLink}
+
+This is a diagnostic email to verify email delivery functionality.`
+        };
+        
+        const startTime = Date.now();
+        const info = await transporter.sendMail(mailOptions);
+        const duration = Date.now() - startTime;
+        
+        console.log(`[${requestId}] Test email sent successfully in ${duration}ms`);
+        console.log(`[${requestId}] Response:`, info);
+        
+        res.json({
+            success: true,
+            requestId,
+            duration,
+            result: {
+                messageId: info.messageId,
+                accepted: info.accepted,
+                rejected: info.rejected,
+                response: info.response,
+                envelope: info.envelope
+            }
+        });
+        
+    } catch (error) {
+        console.error('Send test email error:', error);
+        res.status(500).json({
+            success: false,
+            error: 'Failed to send test email',
+            message: error.message,
+            code: error.code,
+            command: error.command,
+            response: error.response
+        });
     }
 });
 
