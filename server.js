@@ -3,11 +3,9 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const axios = require('axios');
-const mongoose = require('mongoose');
 const session = require('express-session');
-const MongoStore = require('connect-mongo');
 const jwt = require('jsonwebtoken');
-const User = require('./models/User');
+const { testConnection, syncDatabase, User } = require('./models');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -57,20 +55,23 @@ setInterval(() => {
 // Behind a proxy (e.g., Vercel/Heroku), trust proxy to get correct protocol/host
 app.set('trust proxy', true);
 
-// Connect to MongoDB (support lowercase env var too)
-mongoose.connect(process.env.MONGODB_URI || process.env.mongodb_uri || 'mongodb://localhost:27017/safematernity')
-    .catch(err => {
-        console.warn('MongoDB connection failed, running without database:', err.message);
-        console.warn('Note: User authentication features will not work without MongoDB');
-    });
-
-mongoose.connection.on('connected', () => {
-    console.log('Connected to MongoDB');
-});
-
-mongoose.connection.on('error', (err) => {
-    console.error('MongoDB connection error:', err.message);
-});
+// Connect to PostgreSQL
+let dbConnected = false;
+(async () => {
+    try {
+        await testConnection();
+        await syncDatabase();
+        dbConnected = true;
+        console.log('PostgreSQL connected and synchronized successfully');
+    } catch (err) {
+        console.warn('PostgreSQL connection failed:', err.message);
+        console.warn('Note: User authentication features will not work without database');
+        if (process.env.NODE_ENV === 'production' && !process.env.ALLOW_NO_DB) {
+            console.error('Failed to connect to database in production. Exiting...');
+            process.exit(1);
+        }
+    }
+})();
 
 // Simple in-memory cache
 const responseCache = new Map();
@@ -91,11 +92,14 @@ const sessionConfig = {
     }
 };
 
-// Only use MongoStore if MongoDB is connected
-if (mongoose.connection.readyState === 1) {
-    sessionConfig.store = MongoStore.create({
-        mongoUrl: process.env.MONGODB_URI || process.env.mongodb_uri || 'mongodb://localhost:27017/safematernity',
-        touchAfter: 24 * 3600 // Lazy session update (once per 24 hours unless session data changes)
+// Use PostgreSQL session store if available
+if (process.env.DATABASE_URL || process.env.DB_HOST) {
+    const pgSession = require('connect-pg-simple')(session);
+    sessionConfig.store = new pgSession({
+        conString: process.env.DATABASE_URL || 
+                  `postgresql://${process.env.DB_USER || 'postgres'}:${process.env.DB_PASSWORD || 'postgres'}@${process.env.DB_HOST || 'localhost'}:${process.env.DB_PORT || 5432}/${process.env.DB_NAME || 'safematernity'}`,
+        tableName: 'session',
+        ttl: 24 * 60 * 60 // 1 day
     });
 }
 
@@ -156,12 +160,12 @@ const authenticateUser = async (req, res, next) => {
         // Try to verify as JWT first
         const decoded = jwt.verify(token, jwtSecret);
         
-        // Check if MongoDB is connected to fetch full user data
-        if (mongoose.connection.readyState === 1) {
+        // Check if database is connected to fetch full user data
+        if (dbConnected) {
             try {
-                const user = await User.findById(decoded.userId || decoded.id);
+                const user = await User.findByPk(decoded.userId || decoded.id);
                 if (user) {
-                    req.userId = user._id;
+                    req.userId = user.id;
                     req.user = user;
                     return next();
                 }
@@ -173,19 +177,27 @@ const authenticateUser = async (req, res, next) => {
         // Fall back to decoded JWT data if DB unavailable
         req.userId = decoded.userId || decoded.id;
         req.user = {
-            _id: decoded.userId || decoded.id,
+            id: decoded.userId || decoded.id,
             email: decoded.email,
             isPremium: decoded.isPremium || false
         };
         return next();
         
     } catch (jwtError) {
-        // JWT validation failed, try legacy session token if MongoDB connected
-        if (mongoose.connection.readyState === 1) {
+        // JWT validation failed, try legacy session token if database connected
+        if (dbConnected) {
             try {
-                const user = await User.findOne({ 'activeSessions.token': token });
+                // Search for user with matching session token in JSONB
+                const { Op } = require('sequelize');
+                const user = await User.findOne({
+                    where: {
+                        activeSessions: {
+                            [Op.contains]: [{ token }]
+                        }
+                    }
+                });
                 if (user) {
-                    req.userId = user._id;
+                    req.userId = user.id;
                     req.user = user;
                     return next();
                 }

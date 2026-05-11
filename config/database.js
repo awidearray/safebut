@@ -1,56 +1,73 @@
-const mongoose = require('mongoose');
+const { Sequelize } = require('sequelize');
 
-const connectDB = async () => {
-    try {
-        // Check if MongoDB URI is provided (support lowercase fallback)
-        const mongoUri = process.env.MONGODB_URI || process.env.mongodb_uri;
-        if (!mongoUri) {
-            console.error('MONGODB_URI is not defined in environment variables');
-            throw new Error('Database configuration missing');
+// Parse DATABASE_URL for Railway PostgreSQL
+const getDatabaseConfig = () => {
+  const databaseUrl = process.env.DATABASE_URL;
+  
+  if (databaseUrl) {
+    // Railway provides DATABASE_URL in production
+    return {
+      url: databaseUrl,
+      dialect: 'postgres',
+      dialectOptions: {
+        ssl: {
+          require: true,
+          rejectUnauthorized: false
         }
-
-        // Skip connection in serverless environment if already connected
-        if (mongoose.connection.readyState === 1) {
-            console.log('Using existing MongoDB connection');
-            return mongoose.connection;
-        }
-
-        const conn = await mongoose.connect(mongoUri, {
-            useNewUrlParser: true,
-            useUnifiedTopology: true,
-            bufferCommands: false,
-            maxPoolSize: 10,
-        });
-
-        console.log(`MongoDB Connected: ${conn.connection.host}`);
-        
-        // Handle connection events
-        mongoose.connection.on('error', (err) => {
-            console.error('MongoDB connection error:', err);
-        });
-
-        mongoose.connection.on('disconnected', () => {
-            console.log('MongoDB disconnected');
-        });
-
-        // Don't exit process in serverless environment
-        if (process.env.VERCEL !== '1') {
-            process.on('SIGINT', async () => {
-                await mongoose.connection.close();
-                console.log('MongoDB connection closed through app termination');
-                process.exit(0);
-            });
-        }
-
-        return conn;
-    } catch (error) {
-        console.error('Error connecting to MongoDB:', error.message);
-        // Don't exit process in serverless, throw error instead
-        if (process.env.VERCEL === '1') {
-            throw error;
-        }
-        process.exit(1);
-    }
+      },
+      pool: {
+        max: 5,
+        min: 0,
+        acquire: 30000,
+        idle: 10000
+      },
+      logging: process.env.NODE_ENV === 'development' ? console.log : false
+    };
+  }
+  
+  // Fallback for local development
+  return {
+    database: process.env.DB_NAME || 'safematernity',
+    username: process.env.DB_USER || 'postgres',
+    password: process.env.DB_PASSWORD || 'postgres',
+    host: process.env.DB_HOST || 'localhost',
+    port: process.env.DB_PORT || 5432,
+    dialect: 'postgres',
+    pool: {
+      max: 5,
+      min: 0,
+      acquire: 30000,
+      idle: 10000
+    },
+    logging: process.env.NODE_ENV === 'development' ? console.log : false
+  };
 };
 
-module.exports = connectDB;
+// Create Sequelize instance
+let sequelize;
+
+if (process.env.DATABASE_URL) {
+  sequelize = new Sequelize(process.env.DATABASE_URL, getDatabaseConfig());
+} else {
+  const config = getDatabaseConfig();
+  sequelize = new Sequelize(config.database, config.username, config.password, config);
+}
+
+// Test connection
+const testConnection = async () => {
+  try {
+    await sequelize.authenticate();
+    console.log('PostgreSQL connection has been established successfully.');
+    return true;
+  } catch (error) {
+    console.error('Unable to connect to PostgreSQL:', error);
+    return false;
+  }
+};
+
+module.exports = {
+  sequelize,
+  Sequelize,
+  testConnection,
+  getDatabaseConfig
+};

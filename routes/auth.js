@@ -2,9 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
-const User = require('../models/User');
-const EmailLog = require('../models/EmailLog');
-const MagicLinkToken = require('../models/MagicLinkToken');
+const { User, EmailLog, MagicLinkToken } = require('../models');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 
@@ -83,12 +81,12 @@ router.post('/request-magic-link', async (req, res) => {
                 provider: 'brevo',
                 metadata: {
                     from: process.env.SMTP_FROM || 'noreply@safe-maternity.com',
-                    magicLinkToken: token,
+                    magicLinkToken: tokenDoc.token,
                     userAgent: req.headers['user-agent'],
                     ipAddress: req.ip || req.headers['x-forwarded-for'] || req.connection.remoteAddress
                 }
             });
-            console.log(`[${requestId}] Created email log entry: ${emailLog._id}`);
+            console.log(`[${requestId}] Created email log entry: ${emailLog.id}`);
         } catch (logError) {
             console.error(`[${requestId}] Failed to create email log:`, logError);
         }
@@ -366,28 +364,30 @@ router.get('/verify-magic-link', async (req, res) => {
         console.log('Token marked as used in database:', token.substring(0, 8));
         
         // Find or create user by email
-        let user = await User.findOne({ email: tokenData.email.toLowerCase() });
+        let user = await User.findByEmail(tokenData.email);
         let isNewUser = false;
         
         if (!user) {
             isNewUser = true;
             // Create new user with email
-            user = new User({
+            user = await User.create({
                 email: tokenData.email.toLowerCase(),
                 name: tokenData.email.split('@')[0], // Use email prefix as name
                 provider: 'email',
                 referredBy: tokenData.referralCode || null
             });
-            await user.save();
             console.log('Created new user:', user.email);
             
             // Handle referral if referralCode provided
             if (tokenData.referralCode) {
                 try {
-                    const referrer = await User.findOne({ affiliateCode: tokenData.referralCode });
+                    const referrer = await User.findOne({ 
+                        where: { affiliateCode: tokenData.referralCode } 
+                    });
                     if (referrer && referrer.isPremium) {
                         // Award points to referrer (10 points for signup)
-                        await referrer.addReferral(user, 10);
+                        referrer.affiliatePoints += 10;
+                        await referrer.save();
                         console.log(`Referral tracked: ${referrer.email} referred ${user.email}`);
                     } else {
                         console.log('Referral code invalid or referrer not premium:', tokenData.referralCode);
@@ -423,7 +423,7 @@ router.get('/verify-magic-link', async (req, res) => {
             // Save session with explicit save to ensure it persists
             req.session.token = jwtToken;
             req.session.sessionId = sessionId;
-            req.session.userId = user._id.toString();
+            req.session.userId = user.id.toString();
             req.session.userEmail = user.email;
             req.session.loginKeyType = 'email';
             req.session.loginKeyValue = tokenData.email;
@@ -501,10 +501,10 @@ router.post('/ton-wallet', async (req, res) => {
         }
         
         // Find or create user based on TON wallet address
-        let user = await User.findOne({ tonWalletAddress: address });
+        let user = await User.findByTonWallet(address);
         
         if (!user) {
-            user = new User({
+            user = await User.create({
                 tonWalletAddress: address,
                 tonPublicKey: publicKey,
                 tonChain: chain,
@@ -512,7 +512,6 @@ router.post('/ton-wallet', async (req, res) => {
                 name: `TON User ${address.slice(0, 6)}...${address.slice(-4)}`,
                 isPremium: false // Default to free tier, can be updated after payment
             });
-            await user.save();
         }
         
         // Generate JWT token
@@ -538,7 +537,7 @@ router.post('/ton-wallet', async (req, res) => {
             // Update session
             req.session.token = token;
             req.session.sessionId = sessionId;
-            req.session.userId = user._id;
+            req.session.userId = user.id;
             
             // Update last login
             user.lastLogin = new Date();
@@ -654,7 +653,7 @@ router.post('/logout', async (req, res) => {
         
         // Remove session from user's active sessions
         if (userId && sessionId) {
-            const user = await User.findById(userId);
+            const user = await User.findByPk(userId);
             if (user) {
                 await user.removeSession(sessionId);
             }
@@ -685,7 +684,9 @@ router.get('/me', async (req, res) => {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        const user = await User.findById(decoded.userId).select('-searchHistory');
+        const user = await User.findByPk(decoded.userId, {
+            attributes: { exclude: ['searchHistory'] }
+        });
 
         if (!user) {
             return res.status(401).json({ authenticated: false });
@@ -699,7 +700,7 @@ router.get('/me', async (req, res) => {
         
         res.json({
             authenticated: true,
-            id: user._id,
+            id: user.id,
             name: user.name,
             email: user.email,
             profilePicture: user.profilePicture,
@@ -742,7 +743,7 @@ router.get('/sessions', async (req, res) => {
             return res.status(401).json({ error: 'Authentication required' });
         }
         
-        const user = await User.findById(userId);
+        const user = await User.findByPk(userId);
         
         if (!user) {
             return res.status(404).json({ error: 'User not found' });
@@ -789,7 +790,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
             return res.status(401).json({ error: 'Authentication required' });
         }
         
-        const user = await User.findById(userId);
+        const user = await User.findByPk(userId);
         
         if (!user) {
             return res.status(404).json({ error: 'User not found' });
@@ -827,7 +828,7 @@ router.post('/sessions/revoke-all', async (req, res) => {
             return res.status(401).json({ error: 'Authentication required' });
         }
         
-        const user = await User.findById(userId);
+        const user = await User.findByPk(userId);
         
         if (!user) {
             return res.status(404).json({ error: 'User not found' });
