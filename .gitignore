@@ -10,6 +10,7 @@ yarn-error.log*
 .env.development.local
 .env.test.local
 .env.production.local
+.env.vercel
 
 ENV_SETUP.md
 
@@ -37,3 +38,4 @@ coverage/
 *.pid
 *.seed
 *.pid.lock
+.vercel
