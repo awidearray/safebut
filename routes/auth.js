@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
 const User = require('../models/User');
 const EmailLog = require('../models/EmailLog');
+const MagicLinkToken = require('../models/MagicLinkToken');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 
@@ -21,8 +22,8 @@ const transporter = nodemailer.createTransport({
     }
 });
 
-// In-memory storage for magic link tokens (in production, use Redis or database)
-const magicLinkTokens = new Map();
+// Note: Magic link tokens are now stored in MongoDB via MagicLinkToken model
+// This ensures tokens persist across serverless function invocations
 
 // Generate JWT token
 const generateToken = (userId) => {
@@ -44,22 +45,24 @@ router.post('/request-magic-link', async (req, res) => {
             return res.status(400).json({ success: false, error: 'Valid email required' });
         }
         
-        // Generate secure token
-        const token = crypto.randomBytes(32).toString('hex');
-        const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+        // Create and store token in database
+        const ipAddress = req.ip || req.headers['x-forwarded-for'] || req.connection.remoteAddress;
+        const userAgent = req.headers['user-agent'];
+        
+        const tokenDoc = await MagicLinkToken.createToken(
+            email,
+            referralCode || null,
+            requestId,
+            ipAddress,
+            userAgent
+        );
+        
+        const token = tokenDoc.token;
+        const expires = tokenDoc.expires;
         
         console.log(`[${requestId}] Generated token: ${token.substring(0, 8)}...`);
         console.log(`[${requestId}] Token expires at: ${expires.toISOString()}`);
-        
-        // Store token with email, referral code, and expiration
-        magicLinkTokens.set(token, {
-            email,
-            referralCode: referralCode || null,
-            expires,
-            used: false,
-            requestId,
-            createdAt: new Date()
-        });
+        console.log(`[${requestId}] Token stored in database with ID: ${tokenDoc._id}`);
         
         // Create magic link with correct base URL (production-safe)
         // Always use https://safe-maternity.com for production magic links
@@ -348,27 +351,19 @@ router.get('/verify-magic-link', async (req, res) => {
             return res.redirect('/login?error=invalid_token');
         }
         
-        // Check if token exists and is valid
-        const tokenData = magicLinkTokens.get(token);
+        // Verify token from database
+        const verifyResult = await MagicLinkToken.verifyToken(token);
         
-        if (!tokenData) {
-            console.error('Token not found in storage:', token.substring(0, 8));
-            return res.redirect('/login?error=invalid_token');
+        if (!verifyResult.valid) {
+            console.error('Token verification failed:', token.substring(0, 8), verifyResult.error);
+            return res.redirect(`/login?error=${verifyResult.error}`);
         }
         
-        if (tokenData.used) {
-            console.error('Token already used:', token.substring(0, 8));
-            return res.redirect('/login?error=token_used');
-        }
+        const tokenData = verifyResult.data;
         
-        if (new Date() > tokenData.expires) {
-            console.error('Token expired:', token.substring(0, 8));
-            magicLinkTokens.delete(token);
-            return res.redirect('/login?error=token_expired');
-        }
-        
-        // Mark token as used
-        tokenData.used = true;
+        // Mark token as used in database
+        await MagicLinkToken.markAsUsed(token);
+        console.log('Token marked as used in database:', token.substring(0, 8));
         
         // Find or create user by email
         let user = await User.findOne({ email: tokenData.email.toLowerCase() });
@@ -454,8 +449,7 @@ router.get('/verify-magic-link', async (req, res) => {
         user.lastLogin = new Date();
         await user.save();
         
-        // Clean up the magic link token
-        magicLinkTokens.delete(token);
+        // Token cleanup is handled by MongoDB TTL index
         
         console.log('Magic link verified successfully, redirecting user:', user.email);
         
@@ -859,6 +853,48 @@ router.get('/email-diagnostics', async (req, res) => {
             return res.status(403).json({ error: 'Unauthorized' });
         }
         
+        // Get magic link token stats from database
+        let tokenStats = {
+            total: 0,
+            active: 0,
+            expired: 0,
+            used: 0
+        };
+        let recentTokens = [];
+        
+        try {
+            const now = new Date();
+            tokenStats.total = await MagicLinkToken.countDocuments();
+            tokenStats.active = await MagicLinkToken.countDocuments({ 
+                expires: { $gt: now },
+                used: false
+            });
+            tokenStats.expired = await MagicLinkToken.countDocuments({ 
+                expires: { $lte: now }
+            });
+            tokenStats.used = await MagicLinkToken.countDocuments({ 
+                used: true
+            });
+            
+            // Get recent tokens
+            const tokens = await MagicLinkToken.find()
+                .sort({ createdAt: -1 })
+                .limit(10)
+                .lean();
+            
+            recentTokens = tokens.map(t => ({
+                token: t.token.substring(0, 8) + '...',
+                email: t.email,
+                requestId: t.requestId,
+                createdAt: t.createdAt,
+                expires: t.expires,
+                used: t.used,
+                expired: new Date() >= t.expires
+            }));
+        } catch (dbError) {
+            console.error('Failed to fetch token stats:', dbError);
+        }
+        
         const diagnostics = {
             timestamp: new Date().toISOString(),
             environment: process.env.NODE_ENV,
@@ -876,30 +912,8 @@ router.get('/email-diagnostics', async (req, res) => {
                 jwtSecret: process.env.JWT_SECRET ? 'Configured' : 'Not configured',
                 sessionSecret: process.env.SESSION_SECRET ? 'Configured' : 'Not configured'
             },
-            magicLinkTokens: {
-                total: magicLinkTokens.size,
-                active: Array.from(magicLinkTokens.entries()).filter(([_, data]) => 
-                    new Date() < data.expires && !data.used
-                ).length,
-                expired: Array.from(magicLinkTokens.entries()).filter(([_, data]) => 
-                    new Date() >= data.expires
-                ).length,
-                used: Array.from(magicLinkTokens.entries()).filter(([_, data]) => 
-                    data.used
-                ).length
-            },
-            recentTokens: Array.from(magicLinkTokens.entries())
-                .map(([token, data]) => ({
-                    token: token.substring(0, 8) + '...',
-                    email: data.email,
-                    requestId: data.requestId,
-                    createdAt: data.createdAt,
-                    expires: data.expires,
-                    used: data.used,
-                    expired: new Date() >= data.expires
-                }))
-                .slice(-10)
-                .reverse(),
+            magicLinkTokens: tokenStats,
+            recentTokens: recentTokens,
             transporterStatus: 'Unknown',
             testResults: {}
         };
@@ -965,12 +979,10 @@ router.get('/email-diagnostics', async (req, res) => {
             });
         }
         
-        // Memory usage
+        // Database usage
         diagnostics.memory = {
-            magicLinkTokensInMemory: magicLinkTokens.size,
-            recommendation: magicLinkTokens.size > 1000 ? 
-                'Consider implementing Redis or database storage for magic link tokens' : 
-                'Memory usage is acceptable'
+            magicLinkTokensInDB: tokenStats.total,
+            recommendation: 'Magic link tokens are now stored in MongoDB for serverless compatibility'
         };
         
         // Email logs statistics
